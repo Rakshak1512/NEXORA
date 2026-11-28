@@ -60,20 +60,53 @@ if raw_db_url:
                 "for Vercel serverless execution."
             )
         else:
-            # Maintain a healthy local connection pool capable of concurrent queries.
-            engine = create_engine(
-                database_url,
-                pool_size=10,
-                max_overflow=20,
-                pool_timeout=15,
-                pool_recycle=1800,
-                pool_pre_ping=True,
-                connect_args=connect_args,
-            )
-            logger.info(
-                "[Database] Supabase PostgreSQL configured with resilient "
-                "connection pool (10 base connections, up to 20 overflow)."
-            )
+            use_fallback = False
+            try:
+                # Fast pre-flight connection test (4s timeout) to detect paused or unreachable Supabase instances
+                test_connect_args = dict(connect_args)
+                test_connect_args["connect_timeout"] = 4
+                test_engine = create_engine(
+                    database_url,
+                    poolclass=NullPool,
+                    connect_args=test_connect_args,
+                )
+                with test_engine.connect() as conn:
+                    conn.execute(text("SELECT 1"))
+                test_engine.dispose()
+
+                # Maintain a healthy local connection pool capable of concurrent queries.
+                engine = create_engine(
+                    database_url,
+                    pool_size=10,
+                    max_overflow=20,
+                    pool_timeout=15,
+                    pool_recycle=1800,
+                    pool_pre_ping=True,
+                    connect_args=connect_args,
+                )
+                logger.info(
+                    "[Database] Supabase PostgreSQL configured with resilient "
+                    "connection pool (10 base connections, up to 20 overflow)."
+                )
+            except Exception as pg_err:
+                logger.warning(
+                    f"[Database] Primary PostgreSQL connection failed ({pg_err}). "
+                    "Gracefully falling back to local persistent SQLite store so all services remain available."
+                )
+                use_fallback = True
+
+            if use_fallback:
+                app_dir = os.path.dirname(os.path.abspath(__file__))
+                backend_dir = os.path.dirname(app_dir)
+                sqlite_path = os.path.abspath(os.path.join(backend_dir, "cynera.db")).replace(os.sep, "/")
+                sqlite_url = f"sqlite:///{sqlite_path}"
+                engine = create_engine(sqlite_url, connect_args={"check_same_thread": False})
+                @event.listens_for(Engine, "connect")
+                def set_sqlite_pragma(dbapi_connection, connection_record):
+                    cursor = dbapi_connection.cursor()
+                    cursor.execute("PRAGMA foreign_keys=ON")
+                    cursor.close()
+                logger.info(f"[Database] Fallback engine active: Local SQLite store at {sqlite_url}.")
     elif "sqlite" in raw_db_url:
         engine = create_engine(raw_db_url, connect_args={"check_same_thread": False})
         @event.listens_for(Engine, "connect")
